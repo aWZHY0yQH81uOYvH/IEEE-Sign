@@ -34,6 +34,8 @@ typedef struct Color {
 	unsigned char b;
 } Color;
 
+Color hsv2rgb(float, float, float);
+
 typedef struct xorshift32_state {
 	uint32_t a;
 } xorshift32_state;
@@ -46,8 +48,9 @@ const Color lush_green = { .r = 50, .g = 168, .b = 82 };
 const Color off = { .r = 0, .g = 0, .b = 0 };
 
 static Color strip[STRIP_LEN];
-static int program = 0;
-static bool press_detected = false;
+static volatile int program = 0;
+
+static volatile uint32_t millis;
 
 /* The state must be initialized to non-zero */
 static xorshift32_state randomstate = { .a = 0x75AE3D9A };
@@ -55,27 +58,54 @@ static xorshift32_state randomstate = { .a = 0x75AE3D9A };
 extern void output_grb(uint8_t * ptr, uint16_t count);
 extern void reset();
 
-inline void setup() {
+#define DEBOUNCE_DELAY 100
+
+#define SATURATION 100.0f
+#define INTENSITY 100.0f
+
+Color rainbow[STRIP_LEN];
+
+void setup() {
 	// Set LED Pin as output
 	sbi(DDRB, LED_PIN);
-	cbi(PORTB, LED_PIN)
-	// Set program change switch pin as input and engage pull-up resistor
-	cbi(DDRB, SWITCH_PIN);
-	sbi(PORTB, SWITCH_PIN);
+	cbi(PORTB, LED_PIN);
 	// Set inputs for detecting usb power mode
 	cbi(DDRD, TCC0);
 	cbi(DDRD, TCC1);
 	cbi(PORTD, TCC0);
 	cbi(PORTD, TCC1);
 	
-	//sbi(PCMSK0, SWITCH_PIN);
-	//sbi(PCIFR, 0);
-	//sbi(PCICR, 0);
+	// Pin change interrupt on mode button
+	PCMSK0 = (1 << SWITCH_PIN);
+	PCICR = (1 << PCIE0);
 	
+	// Set program change switch pin as input and engage pull-up resistor
+	cbi(DDRB, SWITCH_PIN);
+	sbi(PORTB, SWITCH_PIN);
 	
+	// 1kHz millis interrupt
+	TCCR0A = (1 << WGM01);
+	OCR0A = 249;
+	TCCR0B = (1 << CS01) | (1 << CS00);
+	TIMSK0 = (1 << OCIE0A);
+	
+	// Precompute rainbow
+	for(int i = 0; i < STRIP_LEN; i++)
+		rainbow[i] = hsv2rgb(360.0f * (STRIP_LEN - i - 1) / STRIP_LEN, SATURATION, INTENSITY);
 	
 	sei();
 	
+}
+
+ISR(TIMER0_COMPA_vect) {
+	millis++;
+}
+
+ISR(PCINT0_vect) {
+	static uint32_t last_change = 0;
+	if(!(PINB & (1 << SWITCH_PIN)) && millis - last_change > DEBOUNCE_DELAY)
+		program++;
+	last_change = millis;
 }
 
 uint32_t xorshift32() {
@@ -121,12 +151,12 @@ Color hsv2rgb(float H, float S, float V) {
 	return color;
 }
 
-inline void show(Color * colors, int colors_len) {
+void show(Color * colors, int colors_len) {
 	output_grb((uint8_t*) colors, colors_len * sizeof(Color));
 	reset();
 }
 
-inline void set_solid(Color c, Color * colors, int colors_len) {
+void set_solid(Color c, Color * colors, int colors_len) {
 	for (int i = 0; i < colors_len; i++) {
 		colors[i] = c;
 	}
@@ -196,9 +226,6 @@ void green_red() {
 
 static float hue_val = 0.0;
 
-#define SATURATION 100.0f
-#define INTENSITY 75.0f
-
 void rgb() {
 	//strip[STRIP_LEN - 1] = gold;
 	Color c = hsv2rgb(hue_val, SATURATION, INTENSITY);
@@ -209,6 +236,61 @@ void rgb() {
 	_delay_ms(25);
 	hue_val += 1;
 	hue_val = fmod(hue_val, 360);
+}
+
+void cycle() {
+	for(int i = 0; i < STRIP_LEN; i++)
+		strip[i] = hsv2rgb(360 - fmod(hue_val + 360.0f * i / STRIP_LEN, 360), SATURATION, INTENSITY);
+	show(strip, STRIP_LEN);
+	_delay_ms(10);
+	hue_val += 10;
+	hue_val = fmod(hue_val, 360);
+}
+
+void bugged_but_cool_cycle() {
+	static float fade_pos = 0;
+
+	for(int i = 0; i < STRIP_LEN; i++) {
+		float pos = (float)i / STRIP_LEN;
+		float arg = (fade_pos - 2 * (pos - 0.5f));
+		strip[i] = hsv2rgb(fmod(hue_val + 360.0f * pos, 360), SATURATION, 100 * powf(0.5 * (sin(arg * 2 * M_PI) + 1), 5));
+	}
+	show(strip, STRIP_LEN);
+	_delay_ms(10);
+	
+	hue_val += 10;
+	hue_val = fmod(hue_val, 360);
+	
+	fade_pos += 0.01;
+	if(fade_pos > 1)
+		fade_pos = 0;
+}
+
+void death() {
+	static int offset = 0;
+	static char doom = 0;
+	
+	offset = xorshift32() % STRIP_LEN;
+	
+	if(doom) {
+		for(int i = 0; i < STRIP_LEN; i++) {
+			int ind = (offset + i) % STRIP_LEN;
+			strip[i] = rainbow[ind];
+		}
+		offset = (offset + 1) % STRIP_LEN;
+		doom = 0;
+	} else {
+		for(int i = 0; i < STRIP_LEN; i++) {
+			strip[i].r = 0;
+			strip[i].g = 0;
+			strip[i].b = 0;
+		}
+		doom = 1;
+	}
+	
+	show(strip, STRIP_LEN);
+	
+	_delay_ms(25);
 }
 
 void err() {
@@ -229,7 +311,23 @@ int main(void) {
 	
 	while (1) {
 		if ((PIND & (1 << (TCC0))) == 0 && (PIND & (1 << (TCC1))) == 0) {
-			rgb();
+			switch(program) {
+				case 0:
+					cycle();
+					break;
+					
+				case 1:
+					bugged_but_cool_cycle();
+					break;
+					
+				case 2:
+					death();
+					break;
+					
+				default:
+					program = 0;
+					break;
+			}
 		} else {
 			err();
 		}

@@ -1,5 +1,5 @@
 #define __SFR_OFFSET 0 
-#include <avr/io.h> 
+#include <avr/io.h>
 
 ;extern void output_grb(u8 * ptr, u16 count)
 ;
@@ -12,6 +12,13 @@
 ; r26:27 (X) = data pointer
 
 .equ      OUTBIT,   6
+
+
+
+.equ PORTB, 0x05
+.equ SREG, 0x3F
+
+
 
 
 .global output_grb
